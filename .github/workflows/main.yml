@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-latest   # ← FIXED: macos-14 is retired, use macos-latest
+    runs-on: macos-latest
 
     steps:
       - name: Checkout
@@ -102,6 +102,8 @@ jobs:
             </dict>
             <key>NSPhotoLibraryAddUsageDescription</key>
             <string>Save downloaded videos to your Photos library.</string>
+            <key>NSMicrophoneUsageDescription</key>
+            <string>Needed only for media playback.</string>
           </dict>
           </plist>
           EOF
@@ -115,15 +117,39 @@ jobs:
               let title: String
               let poster: String?
 
+              private var ext: String { url.pathExtension.lowercased() }
+
+              var isAudio: Bool {
+                  ["mp3", "m4a", "aac", "wav", "flac", "aiff", "caf"].contains(ext)
+              }
+
+              var isVideo: Bool {
+                  ["m3u8", "mpd", "mp4", "m4v", "mov", "webm"].contains(ext)
+              }
+
+              /// Audio extraction (M4A export) only works reliably on direct files.
+              var canExtractAudio: Bool {
+                  ["mp4", "m4v", "mov"].contains(ext)
+              }
+
               var kind: String {
-                  switch url.pathExtension.lowercased() {
+                  switch ext {
                   case "m3u8": return "HLS"
                   case "mpd":  return "DASH"
                   case "mp4", "m4v": return "MP4"
                   case "mov":  return "MOV"
                   case "webm": return "WEBM"
-                  default:     return url.pathExtension.uppercased()
+                  case "mp3":  return "MP3"
+                  case "m4a":  return "M4A"
+                  case "aac":  return "AAC"
+                  case "wav":  return "WAV"
+                  case "flac": return "FLAC"
+                  default:     return ext.uppercased()
                   }
+              }
+
+              var iconName: String {
+                  return isAudio ? "music.note" : "film"
               }
 
               var displayTitle: String {
@@ -167,7 +193,7 @@ jobs:
 
               private var onProgress: ((Double) -> Void)?
               private var onFinish: ((Result<URL, Error>) -> Void)?
-              private var currentName: String = "video"
+              private var currentName: String = "media"
 
               private override init() {
                   super.init()
@@ -185,17 +211,24 @@ jobs:
                   return dir
               }
 
+              private func safeName(for item: MediaItem) -> String {
+                  let raw = item.url.deletingPathExtension().lastPathComponent
+                  let base = raw.isEmpty ? "media" : raw
+                  return base
+                      .replacingOccurrences(of: "/", with: "_")
+                      .replacingOccurrences(of: ":", with: "_")
+                      .replacingOccurrences(of: "?", with: "_")
+              }
+
+              // MARK: - Full media download (video or audio)
+
               func download(_ item: MediaItem,
                             progress: @escaping (Double) -> Void,
                             completion: @escaping (Result<URL, Error>) -> Void) {
 
                   onProgress = progress
                   onFinish = completion
-
-                  let rawName = item.url.deletingPathExtension().lastPathComponent
-                  currentName = rawName.isEmpty ? "video" : rawName
-                      .replacingOccurrences(of: "/", with: "_")
-                      .replacingOccurrences(of: ":", with: "_")
+                  currentName = safeName(for: item)
 
                   if item.url.pathExtension.lowercased() == "m3u8" {
                       let asset = AVURLAsset(url: item.url)
@@ -207,7 +240,7 @@ jobs:
                                                                         assetArtworkData: nil,
                                                                         options: opts) else {
                           completion(.failure(NSError(domain: "VideoBrowser", code: -1,
-                              userInfo: [NSLocalizedDescriptionKey: "HLS download task তৈরি হয়নি"])))
+                              userInfo: [NSLocalizedDescriptionKey: "HLS download task could not be created"])))
                           return
                       }
                       task.resume()
@@ -215,7 +248,61 @@ jobs:
                       httpSession.downloadTask(with: item.url).resume()
                   }
               }
+
+              // MARK: - Extract audio-only track (M4A) from a video file
+
+              func extractAudio(from item: MediaItem,
+                                progress: @escaping (Double) -> Void,
+                                completion: @escaping (Result<URL, Error>) -> Void) {
+
+                  guard item.canExtractAudio else {
+                      completion(.failure(NSError(domain: "VideoBrowser", code: -2,
+                          userInfo: [NSLocalizedDescriptionKey:
+                          "Audio extraction is only supported for direct MP4/MOV files. Download the full video instead."])))
+                      return
+                  }
+
+                  let name = safeName(for: item)
+                  let asset = AVURLAsset(url: item.url)
+
+                  guard let session = AVAssetExportSession(asset: asset,
+                                                           presetName: AVAssetExportPresetAppleM4A) else {
+                      completion(.failure(NSError(domain: "VideoBrowser", code: -3,
+                          userInfo: [NSLocalizedDescriptionKey: "Could not create an audio export session"])))
+                      return
+                  }
+
+                  let dest = downloadsDirectory().appendingPathComponent("\(name).m4a")
+                  try? FileManager.default.removeItem(at: dest)
+                  session.outputURL = dest
+                  session.outputFileType = .m4a
+
+                  // Poll progress on the main run loop
+                  let timer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { _ in
+                      progress(Double(session.progress))
+                  }
+                  RunLoop.main.add(timer, forMode: .common)
+
+                  session.exportAsynchronously {
+                      DispatchQueue.main.async {
+                          timer.invalidate()
+                          switch session.status {
+                          case .completed:
+                              progress(1.0)
+                              completion(.success(dest))
+                          case .failed, .cancelled:
+                              let err = session.error ?? NSError(domain: "VideoBrowser", code: -4,
+                                  userInfo: [NSLocalizedDescriptionKey: "Audio extraction failed"])
+                              completion(.failure(err))
+                          default:
+                              break
+                          }
+                      }
+                  }
+              }
           }
+
+          // MARK: - Plain URLSession downloads
 
           extension Downloader: URLSessionDownloadDelegate {
 
@@ -249,6 +336,8 @@ jobs:
                   }
               }
           }
+
+          // MARK: - HLS downloads
 
           extension Downloader: AVAssetDownloadDelegate {
 
@@ -320,7 +409,8 @@ jobs:
 
                   downloadButton.setImage(UIImage(systemName: "arrow.down.circle.fill"), for: .normal)
                   downloadButton.tintColor = .white
-                  downloadButton.addTarget(self, action: #selector(downloadTapped), for: .touchUpInside)
+                  downloadButton.showsMenuAsPrimaryAction = true
+                  buildDownloadMenu()
 
                   statusLabel.textColor = .white
                   statusLabel.font = .systemFont(ofSize: 12, weight: .semibold)
@@ -349,28 +439,83 @@ jobs:
                   ])
               }
 
+              // MARK: - Download menu (Video / Audio options)
+
+              private func buildDownloadMenu() {
+                  var actions: [UIAction] = []
+
+                  if item.isVideo {
+                      actions.append(UIAction(title: "Download Video",
+                                              image: UIImage(systemName: "film")) { [weak self] _ in
+                          self?.startDownload(extractAudio: false)
+                      })
+                  }
+
+                  if item.canExtractAudio {
+                      actions.append(UIAction(title: "Download Audio (M4A)",
+                                              image: UIImage(systemName: "music.note")) { [weak self] _ in
+                          self?.startDownload(extractAudio: true)
+                      })
+                  }
+
+                  if item.isAudio {
+                      actions.append(UIAction(title: "Download Audio",
+                                              image: UIImage(systemName: "music.note")) { [weak self] _ in
+                          self?.startDownload(extractAudio: false)
+                      })
+                  }
+
+                  if actions.isEmpty {
+                      actions.append(UIAction(title: "Download",
+                                              image: UIImage(systemName: "arrow.down.circle")) { [weak self] _ in
+                          self?.startDownload(extractAudio: false)
+                      })
+                  }
+
+                  downloadButton.menu = UIMenu(title: "Download", children: actions)
+              }
+
+              private func startDownload(extractAudio: Bool) {
+                  downloadButton.isEnabled = false
+                  downloadButton.menu = nil
+                  statusLabel.text = extractAudio ? "Extracting audio…" : "Downloading…"
+
+                  let progress: (Double) -> Void = { [weak self] p in
+                      self?.statusLabel.text = String(format: "%@ %.0f%%",
+                                                      extractAudio ? "Extracting audio…" : "Downloading…",
+                                                      p * 100)
+                  }
+
+                  let completion: (Result<URL, Error>) -> Void = { [weak self] result in
+                      guard let self = self else { return }
+                      self.downloadButton.isEnabled = true
+                      self.buildDownloadMenu()
+
+                      switch result {
+                      case .success(let url):
+                          self.statusLabel.text = "Saved: \(url.lastPathComponent)"
+                          self.share(url)
+                      case .failure(let err):
+                          self.statusLabel.text = "Failed: \(err.localizedDescription)"
+                      }
+                  }
+
+                  if extractAudio {
+                      Downloader.shared.extractAudio(from: item,
+                                                     progress: progress,
+                                                     completion: completion)
+                  } else {
+                      Downloader.shared.download(item,
+                                                 progress: progress,
+                                                 completion: completion)
+                  }
+              }
+
+              // MARK: - Actions
+
               @objc private func closeTapped() {
                   player.pause()
                   dismiss(animated: true)
-              }
-
-              @objc private func downloadTapped() {
-                  downloadButton.isEnabled = false
-                  statusLabel.text = "ডাউনলোড শুরু হচ্ছে…"
-
-                  Downloader.shared.download(item, progress: { [weak self] p in
-                      self?.statusLabel.text = String(format: "ডাউনলোড হচ্ছে… %.0f%%", p * 100)
-                  }, completion: { [weak self] result in
-                      guard let self = self else { return }
-                      self.downloadButton.isEnabled = true
-                      switch result {
-                      case .success(let url):
-                          self.statusLabel.text = "সেভ হয়েছে: \(url.lastPathComponent)"
-                          self.share(url)
-                      case .failure(let err):
-                          self.statusLabel.text = "ব্যর্থ: \(err.localizedDescription)"
-                      }
-                  })
               }
 
               private func share(_ url: URL) {
@@ -520,25 +665,29 @@ jobs:
 
               @objc private func showMedia() {
                   if mediaItems.isEmpty {
-                      let a = UIAlertController(title: "এখনো কোনো ভিডিও পাওয়া যায়নি",
-                                                message: "পেজে ভিডিও চালু করুন, তারপর আবার এই বাটনে চাপ দিন।",
+                      let a = UIAlertController(title: "No media found yet",
+                                                message: "Start playback on the page, then tap this button again.",
                                                 preferredStyle: .alert)
                       a.addAction(UIAlertAction(title: "OK", style: .default))
                       present(a, animated: true)
                       return
                   }
 
-                  let sheet = UIAlertController(title: "এই পেজের ভিডিও",
-                                                message: "নেটিভ প্লেয়ারে চালাতে ট্যাপ করুন",
+                  let sheet = UIAlertController(title: "Media on this page",
+                                                message: "Tap an item to play in the native player",
                                                 preferredStyle: .actionSheet)
 
                   for item in mediaItems {
-                      sheet.addAction(UIAlertAction(title: "[\(item.kind)] \(item.displayTitle)",
-                                                    style: .default) { [weak self] _ in
+                      let label = "[\(item.kind)] \(item.displayTitle)"
+                      let action = UIAlertAction(title: label, style: .default) { [weak self] _ in
                           self?.play(item)
-                      })
+                      }
+                      if let img = UIImage(systemName: item.iconName) {
+                          action.setValue(img, forKey: "image")
+                      }
+                      sheet.addAction(action)
                   }
-                  sheet.addAction(UIAlertAction(title: "লিস্ট ক্লিয়ার", style: .destructive) { [weak self] _ in
+                  sheet.addAction(UIAlertAction(title: "Clear List", style: .destructive) { [weak self] _ in
                       self?.mediaItems.removeAll()
                       self?.knownURLs.removeAll()
                       self?.updateUI()
@@ -578,7 +727,8 @@ jobs:
 
               static func isDirectMedia(_ url: URL) -> Bool {
                   let ext = url.pathExtension.lowercased()
-                  return ["m3u8", "mp4", "m4v", "mov", "webm", "mpd"].contains(ext)
+                  return ["m3u8", "mp4", "m4v", "mov", "webm", "mpd",
+                          "mp3", "m4a", "aac", "wav", "flac"].contains(ext)
               }
           }
 
@@ -653,7 +803,7 @@ jobs:
             window.__vbInstalled = true;
 
             var seen = {};
-            var RX = /\.(m3u8|mpd|mp4|m4v|mov|webm)(\?|#|$)/i;
+            var RX = /\.(m3u8|mpd|mp4|m4v|mov|webm|mp3|m4a|aac|wav|flac)(\?|#|$)/i;
 
             function abs(u) {
               try { return new URL(u, document.baseURI).href; } catch (e) { return null; }
