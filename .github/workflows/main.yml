@@ -20,14 +20,10 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      # ------------------------------------------------------------------
-      # 1) Create all files
-      # ------------------------------------------------------------------
       - name: Write project files
         run: |
           mkdir -p Sources Supporting
 
-          # ---------------- project.yml ----------------
           cat > project.yml <<'EOF'
           name: VideoBrowser
           options:
@@ -62,7 +58,6 @@ jobs:
                   TARGETED_DEVICE_FAMILY: "1,2"
           EOF
 
-          # ---------------- Info.plist ----------------
           cat > Supporting/Info.plist <<'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -102,13 +97,10 @@ jobs:
             </dict>
             <key>NSPhotoLibraryAddUsageDescription</key>
             <string>Save downloaded videos to your Photos library.</string>
-            <key>NSMicrophoneUsageDescription</key>
-            <string>Needed only for media playback.</string>
           </dict>
           </plist>
           EOF
 
-          # ---------------- Sources/MediaItem.swift ----------------
           cat > Sources/MediaItem.swift <<'EOF'
           import Foundation
 
@@ -127,7 +119,6 @@ jobs:
                   ["m3u8", "mpd", "mp4", "m4v", "mov", "webm"].contains(ext)
               }
 
-              /// Audio extraction (M4A export) only works reliably on direct files.
               var canExtractAudio: Bool {
                   ["mp4", "m4v", "mov"].contains(ext)
               }
@@ -148,9 +139,7 @@ jobs:
                   }
               }
 
-              var iconName: String {
-                  return isAudio ? "music.note" : "film"
-              }
+              var iconName: String { isAudio ? "music.note" : "film" }
 
               var displayTitle: String {
                   let t = title.isEmpty ? url.lastPathComponent : title
@@ -159,7 +148,6 @@ jobs:
           }
           EOF
 
-          # ---------------- Sources/AppDelegate.swift ----------------
           cat > Sources/AppDelegate.swift <<'EOF'
           import UIKit
 
@@ -179,7 +167,6 @@ jobs:
           }
           EOF
 
-          # ---------------- Sources/Downloader.swift ----------------
           cat > Sources/Downloader.swift <<'EOF'
           import Foundation
           import AVFoundation
@@ -220,8 +207,6 @@ jobs:
                       .replacingOccurrences(of: "?", with: "_")
               }
 
-              // MARK: - Full media download (video or audio)
-
               func download(_ item: MediaItem,
                             progress: @escaping (Double) -> Void,
                             completion: @escaping (Result<URL, Error>) -> Void) {
@@ -249,8 +234,6 @@ jobs:
                   }
               }
 
-              // MARK: - Extract audio-only track (M4A) from a video file
-
               func extractAudio(from item: MediaItem,
                                 progress: @escaping (Double) -> Void,
                                 completion: @escaping (Result<URL, Error>) -> Void) {
@@ -277,7 +260,6 @@ jobs:
                   session.outputURL = dest
                   session.outputFileType = .m4a
 
-                  // Poll progress on the main run loop
                   let timer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { _ in
                       progress(Double(session.progress))
                   }
@@ -301,8 +283,6 @@ jobs:
                   }
               }
           }
-
-          // MARK: - Plain URLSession downloads
 
           extension Downloader: URLSessionDownloadDelegate {
 
@@ -337,8 +317,6 @@ jobs:
               }
           }
 
-          // MARK: - HLS downloads
-
           extension Downloader: AVAssetDownloadDelegate {
 
               func urlSession(_ session: URLSession, assetDownloadTask: AVAssetDownloadTask,
@@ -366,7 +344,6 @@ jobs:
           }
           EOF
 
-          # ---------------- Sources/PlayerViewController.swift ----------------
           cat > Sources/PlayerViewController.swift <<'EOF'
           import UIKit
           import AVKit
@@ -439,8 +416,6 @@ jobs:
                   ])
               }
 
-              // MARK: - Download menu (Video / Audio options)
-
               private func buildDownloadMenu() {
                   var actions: [UIAction] = []
 
@@ -511,8 +486,6 @@ jobs:
                   }
               }
 
-              // MARK: - Actions
-
               @objc private func closeTapped() {
                   player.pause()
                   dismiss(animated: true)
@@ -526,7 +499,6 @@ jobs:
           }
           EOF
 
-          # ---------------- Sources/BrowserViewController.swift ----------------
           cat > Sources/BrowserViewController.swift <<'EOF'
           import UIKit
           import WebKit
@@ -539,6 +511,9 @@ jobs:
               private let urlField = UITextField()
               private let progressBar = UIProgressView(progressViewStyle: .bar)
               private let mediaButton = UIBarButtonItem(title: "🎬 0", style: .plain, target: nil, action: nil)
+              private lazy var downloadItem = UIBarButtonItem(
+                  image: UIImage(systemName: "arrow.down.circle"),
+                  style: .plain, target: self, action: #selector(showDownloadOptions))
 
               private lazy var backItem = UIBarButtonItem(image: UIImage(systemName: "chevron.backward"),
                                                           style: .plain, target: self, action: #selector(goBack))
@@ -550,6 +525,7 @@ jobs:
               private var mediaItems: [MediaItem] = []
               private var knownURLs = Set<String>()
               private var progressObs: NSKeyValueObservation?
+              private var activeAlert: UIAlertController?
 
               private static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 
@@ -560,8 +536,6 @@ jobs:
                   buildChrome()
                   loadHome()
               }
-
-              // MARK: - WebView
 
               private func buildWebView() {
                   let config = WKWebViewConfiguration()
@@ -626,16 +600,17 @@ jobs:
                   urlField.delegate = self
                   navigationItem.titleView = urlField
 
+                  // Media list button — now actually placed on the nav bar
                   mediaButton.target = self
                   mediaButton.action = #selector(showMedia)
+                  navigationItem.rightBarButtonItem = mediaButton
 
-                  navigationItem.rightBarButtonItem = UIBarButtonItem(
-                      image: UIImage(systemName: "character.cursor.ibeam"),
-                      style: .plain, target: self, action: #selector(focusURL))
-
+                  // Toolbar: [<] ... [>] ... [⬇️] ... [⟳]
                   let flex = UIBarButtonItem(systemItem: .flexibleSpace)
-                  let flex2 = UIBarButtonItem(systemItem: .flexibleSpace)
-                  setToolbarItems([backItem, flex, forwardItem, flex2, reloadItem], animated: false)
+                  setToolbarItems(
+                      [backItem, flex, forwardItem, flex, downloadItem, flex, reloadItem],
+                      animated: false
+                  )
                   updateUI()
               }
 
@@ -649,12 +624,11 @@ jobs:
                   backItem.isEnabled = webView.canGoBack
                   forwardItem.isEnabled = webView.canGoForward
                   mediaButton.title = "🎬 \(mediaItems.count)"
+                  downloadItem.isEnabled = !mediaItems.isEmpty
                   if !urlField.isFirstResponder, let u = webView.url?.absoluteString {
                       urlField.text = u
                   }
               }
-
-              // MARK: - Media list
 
               private func addMedia(_ item: MediaItem) {
                   guard !knownURLs.contains(item.url.absoluteString) else { return }
@@ -663,10 +637,12 @@ jobs:
                   updateUI()
               }
 
+              // MARK: - Media list
+
               @objc private func showMedia() {
                   if mediaItems.isEmpty {
                       let a = UIAlertController(title: "No media found yet",
-                                                message: "Start playback on the page, then tap this button again.",
+                                                message: "Start playback on the page, then tap again.",
                                                 preferredStyle: .alert)
                       a.addAction(UIAlertAction(title: "OK", style: .default))
                       present(a, animated: true)
@@ -697,6 +673,111 @@ jobs:
                   present(sheet, animated: true)
               }
 
+              // MARK: - Toolbar download button
+
+              @objc private func showDownloadOptions() {
+                  if mediaItems.isEmpty {
+                      let a = UIAlertController(title: "Nothing to download",
+                                                message: "No media detected on this page yet. Play a video first.",
+                                                preferredStyle: .alert)
+                      a.addAction(UIAlertAction(title: "OK", style: .default))
+                      present(a, animated: true)
+                      return
+                  }
+
+                  let sheet = UIAlertController(title: "Download",
+                                                message: "Choose video or audio",
+                                                preferredStyle: .actionSheet)
+
+                  for item in mediaItems {
+                      if item.isVideo {
+                          // Full video download
+                          let vLabel = "🎬 Video: \(item.displayTitle)"
+                          sheet.addAction(UIAlertAction(title: vLabel, style: .default) { [weak self] _ in
+                              self?.startDownload(item, extractAudio: false)
+                          })
+
+                          // Audio-only download (only for MP4/MOV direct files)
+                          if item.canExtractAudio {
+                              let aLabel = "🎵 Audio: \(item.displayTitle)"
+                              sheet.addAction(UIAlertAction(title: aLabel, style: .default) { [weak self] _ in
+                                  self?.startDownload(item, extractAudio: true)
+                              })
+                          }
+                      } else if item.isAudio {
+                          let aLabel = "🎵 Audio: \(item.displayTitle)"
+                          sheet.addAction(UIAlertAction(title: aLabel, style: .default) { [weak self] _ in
+                              self?.startDownload(item, extractAudio: false)
+                          })
+                      }
+                  }
+
+                  sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+                  if let pop = sheet.popoverPresentationController { pop.barButtonItem = downloadItem }
+                  present(sheet, animated: true)
+              }
+
+              private func startDownload(_ item: MediaItem, extractAudio: Bool) {
+                  let alert = UIAlertController(
+                      title: extractAudio ? "Extracting Audio" : "Downloading",
+                      message: "0%",
+                      preferredStyle: .alert
+                  )
+                  activeAlert = alert
+                  alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self] _ in
+                      self?.activeAlert = nil
+                  })
+                  present(alert, animated: true)
+
+                  let progress: (Double) -> Void = { p in
+                      DispatchQueue.main.async {
+                          self.activeAlert?.message = String(format: "%.0f%%", p * 100)
+                      }
+                  }
+
+                  let completion: (Result<URL, Error>) -> Void = { [weak self] result in
+                      guard let self = self else { return }
+                      let current = self.activeAlert
+                      self.activeAlert = nil
+                      current?.dismiss(animated: true) {
+                          switch result {
+                          case .success(let url):
+                              let a = UIAlertController(
+                                  title: "Saved",
+                                  message: url.lastPathComponent,
+                                  preferredStyle: .alert
+                              )
+                              a.addAction(UIAlertAction(title: "Share", style: .default) { _ in
+                                  let ac = UIActivityViewController(activityItems: [url],
+                                                                    applicationActivities: nil)
+                                  if let pop = ac.popoverPresentationController {
+                                      pop.sourceView = self.view
+                                  }
+                                  self.present(ac, animated: true)
+                              })
+                              a.addAction(UIAlertAction(title: "OK", style: .cancel))
+                              self.present(a, animated: true)
+                          case .failure(let err):
+                              let a = UIAlertController(
+                                  title: "Download Failed",
+                                  message: err.localizedDescription,
+                                  preferredStyle: .alert
+                              )
+                              a.addAction(UIAlertAction(title: "OK", style: .default))
+                              self.present(a, animated: true)
+                          }
+                      }
+                  }
+
+                  if extractAudio {
+                      Downloader.shared.extractAudio(from: item, progress: progress, completion: completion)
+                  } else {
+                      Downloader.shared.download(item, progress: progress, completion: completion)
+                  }
+              }
+
+              // MARK: - Play
+
               private func play(_ item: MediaItem) {
                   syncCookies()
 
@@ -723,7 +804,6 @@ jobs:
               @objc private func goBack() { if webView.canGoBack { webView.goBack() } }
               @objc private func goForward() { if webView.canGoForward { webView.goForward() } }
               @objc private func reloadPage() { webView.reload() }
-              @objc private func focusURL() { urlField.becomeFirstResponder() }
 
               static func isDirectMedia(_ url: URL) -> Bool {
                   let ext = url.pathExtension.lowercased()
@@ -732,14 +812,11 @@ jobs:
               }
           }
 
-          // MARK: - WKScriptMessageHandler
-
           extension BrowserViewController: WKScriptMessageHandler {
               func userContentController(_ userContentController: WKUserContentController,
                                          didReceive message: WKScriptMessage) {
                   guard message.name == "mediaFound" else { return }
                   guard let arr = message.body as? [[String: Any]] else { return }
-
                   for dict in arr {
                       guard let s = dict["url"] as? String, let u = URL(string: s) else { continue }
                       let title = (dict["title"] as? String) ?? u.lastPathComponent
@@ -748,8 +825,6 @@ jobs:
                   }
               }
           }
-
-          // MARK: - WKNavigationDelegate
 
           extension BrowserViewController: WKNavigationDelegate {
               func webView(_ webView: WKWebView,
@@ -768,8 +843,6 @@ jobs:
               func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { updateUI() }
           }
 
-          // MARK: - WKUIDelegate
-
           extension BrowserViewController: WKUIDelegate {
               func webView(_ webView: WKWebView,
                            createWebViewWith configuration: WKWebViewConfiguration,
@@ -781,8 +854,6 @@ jobs:
                   return nil
               }
           }
-
-          // MARK: - UITextFieldDelegate
 
           extension BrowserViewController: UITextFieldDelegate {
               func textFieldShouldReturn(_ textField: UITextField) -> Bool {
@@ -796,7 +867,6 @@ jobs:
           }
           EOF
 
-          # ---------------- Sources/scanner.js ----------------
           cat > Sources/scanner.js <<'EOF'
           (function () {
             if (window.__vbInstalled) return;
@@ -864,17 +934,10 @@ jobs:
           EOF
 
           echo "✅ All files created"
-          ls -R
 
-      # ------------------------------------------------------------------
-      # 2) Generate Xcode project
-      # ------------------------------------------------------------------
       - name: Generate Xcode project
         run: xcodegen generate
 
-      # ------------------------------------------------------------------
-      # 3) Build (unsigned)
-      # ------------------------------------------------------------------
       - name: Build app
         run: |
           set -o pipefail
@@ -889,9 +952,6 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             build | tail -n 50
 
-      # ------------------------------------------------------------------
-      # 4) Package as IPA
-      # ------------------------------------------------------------------
       - name: Package IPA
         run: |
           APP="build/Build/Products/Release-iphoneos/VideoBrowser.app"
@@ -909,9 +969,6 @@ jobs:
           path: VideoBrowser.ipa
           retention-days: 30
 
-      # ------------------------------------------------------------------
-      # 5) Create Release on tag push
-      # ------------------------------------------------------------------
       - name: Create Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
